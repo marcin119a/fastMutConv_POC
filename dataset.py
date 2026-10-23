@@ -95,6 +95,11 @@ class PatientMutationDataset(Dataset):
     """
     Each item: x – float32 binary mutation vector, shape (N, 1).
 
+    Node order follows `gene_index` (built from the network file); the panel
+    columns of joined.parquet are permuted into that order, genes absent from
+    the network are dropped and network genes absent from the panel stay 0.
+    `barcodes` / `primary_site` keep the patient metadata in row order.
+
     The dataset also stores `edge_index` [2, E] and `num_nodes` N so that
     callers don't need to reconstruct the graph topology separately.
 
@@ -114,18 +119,40 @@ class PatientMutationDataset(Dataset):
 
         joined = pd.read_parquet(joined_path)
         n = self.num_nodes
-        xs = []
-        for _, row in joined.iterrows():
-            x = torch.zeros(n, 1, dtype=torch.float32)  # [N, 1]
-            genes = row["Hugo_Symbol_mutation"]
-            if isinstance(genes, (list, np.ndarray)):
-                for g in genes:
-                    if g in gene_index:
-                        x[gene_index[g], 0] = 1.0
-            xs.append(x)
 
-        # Stack upfront: (P, N, 1) — DataLoader will produce (B, N, 1) batches.
-        self.x = torch.stack(xs)  # (P, N, 1)
+        self.barcodes: list[str] = joined["case_barcode"].astype(str).tolist()
+        self.primary_site: list[str] = (
+            joined["primary_site"].fillna("Unknown").astype(str).tolist()
+            if "primary_site" in joined.columns else ["Unknown"] * len(joined)
+        )
+
+        if "mutation" in joined.columns:
+            # Format used by data/tcga/joined.parquet (same as DeepGraphMut_POC):
+            #   Hugo_Symbol_mutation – the *gene order* of the panel (identical in every row)
+            #   mutation             – per-patient vector over that panel, non-zero = mutated
+            gene_order = list(joined["Hugo_Symbol_mutation"].iloc[0])
+            mut = np.stack(joined["mutation"].to_numpy()).astype(np.float32)   # (P, G_panel)
+            mut = (mut > 0).astype(np.float32)
+
+            pos = np.array([gene_index.get(g, -1) for g in gene_order], dtype=np.int64)
+            keep = pos >= 0
+            x = np.zeros((len(joined), n), dtype=np.float32)
+            x[:, pos[keep]] = mut[:, keep]
+            self.n_panel_genes_missing = int((~keep).sum())
+        else:
+            # Legacy format: Hugo_Symbol_mutation holds the list of *mutated* genes per patient.
+            x = np.zeros((len(joined), n), dtype=np.float32)
+            for r, genes in enumerate(joined["Hugo_Symbol_mutation"]):
+                if isinstance(genes, (list, np.ndarray)):
+                    for g in genes:
+                        j = gene_index.get(g)
+                        if j is not None:
+                            x[r, j] = 1.0
+            self.n_panel_genes_missing = 0
+
+        # (P, N, 1) — DataLoader will produce (B, N, 1) batches.
+        self.x = torch.from_numpy(x).unsqueeze(-1)
+        self.mutation_rate = float(self.x.mean())
 
     def __len__(self) -> int:
         return len(self.x)
@@ -161,7 +188,8 @@ def make_loaders(
         generator=torch.Generator().manual_seed(seed),
     )
 
-    kwargs = dict(batch_size=batch_size, num_workers=num_workers, pin_memory=True)
+    kwargs = dict(batch_size=batch_size, num_workers=num_workers,
+                  pin_memory=torch.cuda.is_available())
     return (
         DataLoader(train_ds, shuffle=True, **kwargs),
         DataLoader(val_ds, shuffle=False, **kwargs),

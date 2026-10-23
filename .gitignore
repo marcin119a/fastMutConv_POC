@@ -64,3 +64,6 @@ checkpoints/
 
 # Ignore heavy/binary artifacts under data/
 data/
+
+# Weights & Biases local run files
+wandb/
